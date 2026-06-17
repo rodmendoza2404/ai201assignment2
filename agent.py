@@ -92,9 +92,130 @@ def run_agent(query: str, wardrobe: dict) -> dict:
     Before writing code, complete the Planning Loop and State Management sections
     of planning.md — your implementation should match what you described there.
     """
-    # TODO: implement the planning loop
     session = _new_session(query, wardrobe)
-    session["error"] = "Planning loop not yet implemented."
+
+    # Step 1 — guard against an empty query
+    if not query or not query.strip():
+        session["error"] = (
+            "Please describe what you're looking for (e.g. 'vintage denim jacket under $40')."
+        )
+        return session
+
+    # Step 2 — parse query into description, size, and max_price using
+    # deterministic string processing (keeps the planning loop fast and stable).
+    text = query.strip()
+    working = text
+
+    # max_price patterns: "under $30", "below 25", "$40", "30 dollars"
+    max_price = None
+    price_markers = ["under", "below", "less than", "max", "up to", "<="]
+    lowered = working.lower()
+    price_start = -1
+    for marker in price_markers:
+        idx = lowered.find(marker)
+        if idx != -1 and (price_start == -1 or idx < price_start):
+            price_start = idx
+    if price_start != -1:
+        after = working[price_start:]
+        digits = []
+        seen_digit = False
+        for ch in after:
+            if ch.isdigit() or ch == ".":
+                digits.append(ch)
+                seen_digit = True
+            elif seen_digit:
+                break
+        if digits:
+            try:
+                max_price = float("".join(digits))
+            except ValueError:
+                max_price = None
+        if max_price is not None:
+            working = working[:price_start] + working[price_start + len(after):]
+    else:
+        # direct price like "$30" or "30 dollars"
+        dollar_idx = working.find("$")
+        if dollar_idx != -1:
+            after = working[dollar_idx + 1 :]
+            digits = []
+            for ch in after:
+                if ch.isdigit() or ch == ".":
+                    digits.append(ch)
+                else:
+                    break
+            if digits:
+                try:
+                    max_price = float("".join(digits))
+                    working = working.replace(f"${''.join(digits)}", "", 1)
+                except ValueError:
+                    max_price = None
+
+    # size: "size M", "size 8", or a standalone size token
+    size = None
+    lowered = working.lower()
+    if "size" in lowered:
+        idx = lowered.find("size")
+        after = working[idx + len("size") :].strip()
+        token = ""
+        for ch in after:
+            if ch.isalnum() or ch in {".", "/"}:
+                token += ch
+            elif token:
+                break
+        if token:
+            size = token.upper()
+            working = working[:idx] + working[idx + len("size") + len(token) :]
+    else:
+        for raw_tok in working.replace(",", " ").replace(".", " ").split():
+            tok = raw_tok.strip()
+            if tok.lower() in {"xs", "s", "m", "l", "xl", "xxl"}:
+                size = tok.upper()
+                working = working.replace(tok, "", 1)
+                break
+
+    # description: leftover text, cleaned up
+    description = " ".join(working.replace(",", " ").split()).strip(" ,.-")
+    if not description:
+        description = text
+
+    session["parsed"] = {
+        "description": description,
+        "size": size,
+        "max_price": max_price,
+    }
+
+    # Step 3 — search listings
+    session["search_results"] = search_listings(
+        description=description,
+        size=size,
+        max_price=max_price,
+    )
+
+    if not session["search_results"]:
+        size_part = f", size {size}" if size else ""
+        price_part = f" under ${max_price:.0f}" if max_price is not None else ""
+        session["error"] = (
+            f'No listings matched "{description}"{size_part}{price_part}. '
+            "Try broader keywords or remove one filter."
+        )
+        return session
+
+    # Step 4 — select the top-ranked item
+    session["selected_item"] = session["search_results"][0]
+
+    # Step 5 — suggest an outfit
+    session["outfit_suggestion"] = suggest_outfit(
+        new_item=session["selected_item"],
+        wardrobe=session["wardrobe"],
+    )
+
+    # Step 6 — create a fit card
+    session["fit_card"] = create_fit_card(
+        outfit=session["outfit_suggestion"],
+        new_item=session["selected_item"],
+    )
+
+    # Step 7 — return completed session
     return session
 
 
